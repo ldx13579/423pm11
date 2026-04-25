@@ -1,0 +1,152 @@
+球场预约系统 API 文档
+========================
+
+基础URL: http://localhost:5000/api
+
+认证
+----
+所有需要登录的接口需要在Header中携带:
+Authorization: Bearer <access_token>
+
+用户注册
+POST /auth/register
+Body:
+{
+    "username": "testuser",
+    "password": "password123",
+    "phone": "13800138000"
+}
+
+用户登录
+POST /auth/login
+Body:
+{
+    "username": "testuser",
+    "password": "password123"
+}
+
+场地管理
+--------
+获取场地列表
+GET /courts
+参数:
+- court_type: 场地类型 (可选)
+- is_active: 是否激活 (可选)
+
+创建场地 (管理员)
+POST /courts
+Body:
+{
+    "name": "篮球场地A",
+    "court_type": "basketball",
+    "location": "一楼1号场",
+    "base_price": 100.0,
+    "capacity": 10
+}
+
+获取场地详情
+GET /courts/<court_id>
+
+更新场地 (管理员)
+PUT /courts/<court_id>
+
+删除场地 (管理员)
+DELETE /courts/<court_id>
+
+时段查询
+--------
+查询可预约时段
+GET /slots/available
+参数:
+- date: 日期 (YYYY-MM-DD, 必填)
+- court_type: 场地类型 (可选)
+- court_id: 场地ID (可选)
+
+预约管理
+--------
+获取我的预约列表
+GET /bookings
+参数:
+- status: 预约状态 (可选)
+- page: 页码 (可选, 默认1)
+- per_page: 每页数量 (可选, 默认20)
+
+创建预约 (锁定场地15分钟)
+POST /bookings
+Body:
+{
+    "court_id": 1,
+    "slot_id": 1,
+    "booking_date": "2026-04-25"
+}
+
+获取预约详情
+GET /bookings/<booking_id>
+
+支付预约
+POST /bookings/<booking_id>/pay
+
+取消预约
+POST /bookings/<booking_id>/cancel
+
+管理后台
+--------
+特殊日期管理
+GET /admin/special-dates
+参数:
+- date_type: 日期类型 (holiday/maintenance/special)
+- start_date: 开始日期
+- end_date: 结束日期
+
+创建特殊日期 (管理员)
+POST /admin/special-dates
+Body:
+{
+    "date": "2026-05-01",
+    "date_type": "holiday",
+    "name": "劳动节",
+    "is_bookable": true,
+    "price_multiplier": 1.5,
+    "description": "五一劳动节假期"
+}
+
+获取/更新/删除特殊日期
+GET/PUT/DELETE /admin/special-dates/<date_id>
+
+价格配置管理
+GET /admin/price-configs
+参数:
+- court_type: 场地类型 (可选)
+- is_active: 是否激活 (可选)
+
+创建价格配置 (管理员)
+POST /admin/price-configs
+Body:
+{
+    "name": "周末加价",
+    "court_type": "basketball",
+    "day_of_week": 5,
+    "price_multiplier": 1.5,
+    "priority": 2
+}
+
+获取/更新/删除价格配置
+GET/PUT/DELETE /admin/price-configs/<config_id>
+
+预约状态说明
+------------
+- locked: 已锁定 (15分钟内需支付)
+- paid: 已支付 (预约成功)
+- cancelled: 已取消
+- completed: 已完成
+- expired: 已过期 (锁定超时)
+
+取消规则
+--------
+- 开场前2小时: 免费取消
+- 开场前2小时内: 扣除信用分10分
+
+默认管理员账号
+--------------
+用户名: admin
+密码: admin123
