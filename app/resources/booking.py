@@ -5,6 +5,7 @@ from datetime import datetime, date, timedelta
 from flask import request, current_app
 from flask_restful import Resource
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy.orm import joinedload
 from app import db
 from app.models import User, Court, TimeSlot, Booking, SpecialDate, PriceConfig, CreditRecord, Notification
 from app.models.booking import BookingStatus
@@ -96,20 +97,14 @@ class BookingList(Resource):
         if status:
             query = query.filter_by(status=status)
         
-        query = query.order_by(Booking.created_at.desc())
+        query = query.options(
+            joinedload(Booking.court),
+            joinedload(Booking.slot)
+        ).order_by(Booking.created_at.desc())
         
         pagination = query.paginate(page=page, per_page=per_page, error_out=False)
         
-        bookings = []
-        for booking in pagination.items:
-            booking_dict = booking.to_dict()
-            court = Court.query.get(booking.court_id)
-            slot = TimeSlot.query.get(booking.slot_id)
-            if court:
-                booking_dict['court'] = court.to_dict()
-            if slot:
-                booking_dict['slot'] = slot.to_dict()
-            bookings.append(booking_dict)
+        bookings = [booking.to_dict(include_relations=True) for booking in pagination.items]
         
         return {
             'bookings': bookings,
@@ -211,7 +206,10 @@ class BookingDetail(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        booking = Booking.query.get(booking_id)
+        booking = Booking.query.options(
+            joinedload(Booking.court),
+            joinedload(Booking.slot)
+        ).filter_by(id=booking_id).first()
         
         if not booking:
             return {'message': '预约不存在'}, 404
@@ -219,15 +217,7 @@ class BookingDetail(Resource):
         if not user.is_admin and booking.user_id != user_id:
             return {'message': '权限不足'}, 403
         
-        booking_dict = booking.to_dict()
-        court = Court.query.get(booking.court_id)
-        slot = TimeSlot.query.get(booking.slot_id)
-        if court:
-            booking_dict['court'] = court.to_dict()
-        if slot:
-            booking_dict['slot'] = slot.to_dict()
-        
-        return {'booking': booking_dict}, 200
+        return {'booking': booking.to_dict(include_relations=True)}, 200
 
 class BookingPayment(Resource):
     @jwt_required()
