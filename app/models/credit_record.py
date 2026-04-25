@@ -4,6 +4,7 @@ from app import db
 class CreditRecordType:
     INITIAL = 'initial'
     LATE_CANCEL = 'late_cancel'
+    LOCK_ABUSE = 'lock_abuse'
     NO_SHOW = 'no_show'
     GOOD_BEHAVIOR = 'good_behavior'
     ADMIN_ADJUST = 'admin_adjust'

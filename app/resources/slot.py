@@ -4,6 +4,7 @@ from flask_restful import Resource
 from app import db
 from app.models import Court, TimeSlot, Booking, SpecialDate, PriceConfig
 from app.models.booking import BookingStatus
+from app.services.price_calculator import calculate_price
 
 class AvailableSlots(Resource):
     def get(self):
@@ -65,7 +66,7 @@ class AvailableSlots(Resource):
             court_slots = []
             
             for slot in slots:
-                price = self._calculate_price(court, slot, query_date, special_date)
+                price = calculate_price(court, slot, query_date, special_date)
                 
                 existing_booking = Booking.query.filter(
                     Booking.court_id == court.id,
@@ -120,28 +121,3 @@ class AvailableSlots(Resource):
             }
             for name, start, end in default_times
         ]
-    
-    def _calculate_price(self, court, slot, query_date, special_date):
-        price = court.base_price
-        
-        price_configs = PriceConfig.query.filter_by(
-            court_type=court.court_type,
-            is_active=True
-        ).order_by(PriceConfig.priority.desc()).all()
-        
-        for config in price_configs:
-            if config.day_of_week is not None and config.day_of_week != query_date.weekday():
-                continue
-            if config.slot_id is not None and config.slot_id != slot.id:
-                continue
-            
-            if config.price:
-                price = config.price
-            if config.price_multiplier:
-                price *= config.price_multiplier
-            break
-        
-        if special_date:
-            price *= special_date.price_multiplier
-        
-        return round(price, 2)

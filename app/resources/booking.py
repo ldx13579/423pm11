@@ -1,5 +1,6 @@
 import random
 import string
+import hashlib
 from datetime import datetime, date, timedelta
 from flask import request, current_app
 from flask_restful import Resource
@@ -9,10 +10,64 @@ from app.models import User, Court, TimeSlot, Booking, SpecialDate, PriceConfig,
 from app.models.booking import BookingStatus
 from app.models.credit_record import CreditRecordType
 from app.services.notification import NotificationService
+from app.services.price_calculator import calculate_price
 
-def generate_entry_code(length=8):
+def generate_entry_code(length=8, max_retries=None):
+    if max_retries is None:
+        max_retries = current_app.config.get('MAX_ENTRY_CODE_RETRIES', 10)
+    
     chars = string.ascii_uppercase + string.digits
-    return ''.join(random.choices(chars, k=length))
+    
+    for _ in range(max_retries):
+        code = ''.join(random.choices(chars, k=length))
+        if not Booking.query.filter_by(entry_code=code).first():
+            return code
+    
+    timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+    hash_obj = hashlib.md5(timestamp.encode())
+    hash_hex = hash_obj.hexdigest().upper()
+    code = hash_hex[:length]
+    retry_count = 0
+    max_hash_retries = 100
+    
+    while Booking.query.filter_by(entry_code=code).first() and retry_count < max_hash_retries:
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f') + str(random.randint(0, 9999))
+        hash_obj = hashlib.md5(timestamp.encode())
+        hash_hex = hash_obj.hexdigest().upper()
+        code = hash_hex[:length]
+        retry_count += 1
+    
+    if retry_count >= max_hash_retries:
+        code = _generate_unique_code_by_timestamp(length)
+    
+    return code
+
+def _generate_unique_code_by_timestamp(length):
+    chars = string.ascii_uppercase + string.digits
+    timestamp = int(datetime.utcnow().timestamp() * 1000000)
+    
+    code_parts = []
+    for i in range(length):
+        code_parts.append(chars[timestamp % len(chars)])
+        timestamp = timestamp // len(chars)
+    
+    code = ''.join(code_parts)
+    suffix = 0
+    while Booking.query.filter_by(entry_code=code).first():
+        suffix += 1
+        code = ''.join(code_parts[:-1]) + chars[suffix % len(chars)]
+    
+    return code
+
+def _get_user_lock_cancel_count(user_id, hours=1):
+    cutoff_time = datetime.utcnow() - timedelta(hours=hours)
+    count = Booking.query.filter(
+        Booking.user_id == user_id,
+        Booking.status == BookingStatus.CANCELLED,
+        Booking.locked_at >= cutoff_time,
+        Booking.paid_at == None
+    ).count()
+    return count
 
 class BookingList(Resource):
     @jwt_required()
@@ -24,8 +79,12 @@ class BookingList(Resource):
             return {'message': '用户不存在'}, 404
         
         status = request.args.get('status')
-        page = request.args.get('page', 1, type=int)
-        per_page = request.args.get('per_page', 20, type=int)
+        page = max(1, request.args.get('page', 1, type=int))
+        
+        max_page_size = current_app.config.get('MAX_PAGE_SIZE', 100)
+        default_page_size = current_app.config.get('DEFAULT_PAGE_SIZE', 20)
+        per_page = request.args.get('per_page', default_page_size, type=int)
+        per_page = max(1, min(per_page, max_page_size))
         
         query = Booking.query.filter_by(user_id=user_id)
         
@@ -68,8 +127,11 @@ class BookingList(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        if user.credit_score < 60:
-            return {'message': '信用分过低，无法预约'}, 400
+        min_credit_score = 60
+        if user.credit_score < min_credit_score:
+            return {
+                'message': f'信用分过低，无法预约。当前信用分：{user.credit_score}，最低要求：{min_credit_score}'
+            }, 400
         
         data = request.get_json()
         
@@ -116,11 +178,9 @@ class BookingList(Resource):
             else:
                 return {'message': '该时段已被预约'}, 400
         
-        price = self._calculate_price(court, slot, booking_date, special_date)
+        price = calculate_price(court, slot, booking_date, special_date)
         
         entry_code = generate_entry_code()
-        while Booking.query.filter_by(entry_code=entry_code).first():
-            entry_code = generate_entry_code()
         
         booking = Booking(
             user_id=user_id,
@@ -141,31 +201,6 @@ class BookingList(Resource):
             'booking': booking.to_dict(),
             'lock_minutes': current_app.config['BOOKING_LOCK_MINUTES']
         }, 201
-    
-    def _calculate_price(self, court, slot, booking_date, special_date):
-        price = court.base_price
-        
-        price_configs = PriceConfig.query.filter_by(
-            court_type=court.court_type,
-            is_active=True
-        ).order_by(PriceConfig.priority.desc()).all()
-        
-        for config in price_configs:
-            if config.day_of_week is not None and config.day_of_week != booking_date.weekday():
-                continue
-            if config.slot_id is not None and config.slot_id != slot.id:
-                continue
-            
-            if config.price:
-                price = config.price
-            if config.price_multiplier:
-                price *= config.price_multiplier
-            break
-        
-        if special_date:
-            price *= special_date.price_multiplier
-        
-        return round(price, 2)
 
 class BookingDetail(Resource):
     @jwt_required()
@@ -256,10 +291,51 @@ class BookingCancel(Resource):
             return {'message': '预约已取消或失效'}, 400
         
         if booking.status == BookingStatus.LOCKED:
+            max_lock_cancels = current_app.config.get('MAX_LOCK_CANCELS_PER_HOUR', 3)
+            lock_abuse_penalty = current_app.config.get('CREDIT_SCORE_PENALTY_LOCK_ABUSE', 2)
+            min_credit_score = current_app.config.get('CREDIT_SCORE_MINIMUM', 0)
+            
+            recent_cancels = _get_user_lock_cancel_count(user_id, hours=1)
+            
             booking.status = BookingStatus.CANCELLED
             booking.cancelled_at = datetime.utcnow()
+            
+            if recent_cancels >= max_lock_cancels:
+                score_before = user.credit_score
+                actual_penalty = min(lock_abuse_penalty, score_before - min_credit_score)
+                
+                if actual_penalty > 0:
+                    score_after = score_before - actual_penalty
+                    user.credit_score = score_after
+                    
+                    credit_record = CreditRecord(
+                        user_id=user.id,
+                        score_change=-actual_penalty,
+                        score_before=score_before,
+                        score_after=score_after,
+                        record_type=CreditRecordType.LOCK_ABUSE,
+                        description=f'1小时内第{recent_cancels + 1}次锁定后取消预约，扣除{actual_penalty}信用分',
+                        reference_id=booking.id
+                    )
+                    
+                    db.session.add(credit_record)
+                    
+                    db.session.commit()
+                    
+                    return {
+                        'message': f'预约已取消。因1小时内频繁锁定取消({recent_cancels + 1}次)，扣除{actual_penalty}信用分',
+                        'booking': booking.to_dict(),
+                        'credit_score_before': score_before,
+                        'credit_score_after': score_after
+                    }, 200
+            
             db.session.commit()
-            return {'message': '预约已取消'}, 200
+            
+            return {
+                'message': '预约已取消',
+                'recent_lock_cancels': recent_cancels + 1,
+                'max_allowed': max_lock_cancels
+            }, 200
         
         if booking.status != BookingStatus.PAID:
             return {'message': '预约状态异常，无法取消'}, 400
@@ -272,34 +348,37 @@ class BookingCancel(Resource):
         
         if not can_cancel_free:
             penalty = current_app.config['CREDIT_SCORE_PENALTY_LATE_CANCEL']
+            min_credit_score = current_app.config.get('CREDIT_SCORE_MINIMUM', 0)
             score_before = user.credit_score
-            score_after = max(0, score_before - penalty)
+            actual_penalty = min(penalty, score_before - min_credit_score)
+            score_after = score_before - actual_penalty
             
             user.credit_score = score_after
             
             credit_record = CreditRecord(
                 user_id=user.id,
-                score_change=-penalty,
+                score_change=-actual_penalty,
                 score_before=score_before,
                 score_after=score_after,
                 record_type=CreditRecordType.LATE_CANCEL,
-                description=f'开场前{free_cancel_hours}小时内取消预约，扣除{penalty}信用分',
+                description=f'开场前{free_cancel_hours}小时内取消预约，扣除{actual_penalty}信用分',
                 reference_id=booking.id
             )
             
             db.session.add(credit_record)
-        
-        db.session.commit()
-        
-        if can_cancel_free:
+            
+            db.session.commit()
+            
             return {
-                'message': '预约已免费取消',
-                'booking': booking.to_dict()
-            }, 200
-        else:
-            return {
-                'message': f'预约已取消，因距开场不足{free_cancel_hours}小时，扣除{penalty}信用分',
+                'message': f'预约已取消，因距开场不足{free_cancel_hours}小时，扣除{actual_penalty}信用分',
                 'booking': booking.to_dict(),
                 'credit_score_before': score_before,
                 'credit_score_after': score_after
             }, 200
+        
+        db.session.commit()
+        
+        return {
+            'message': '预约已免费取消',
+            'booking': booking.to_dict()
+        }, 200
