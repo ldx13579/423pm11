@@ -6,7 +6,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app import db
 from app.models import Booking, CoachBooking
 from app.models.booking import BookingStatus
-from app.models.coach import CoachBookingStatus
+from app.models.coach import CoachBookingStatus, CoachSchedule, CoachScheduleStatus
 
 scheduler = BackgroundScheduler()
 
@@ -78,6 +78,13 @@ def check_expired_coach_bookings():
         
         for booking in expired_bookings:
             booking.status = CoachBookingStatus.EXPIRED
+            
+            if booking.schedule_id:
+                schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                if schedule and schedule.status == CoachScheduleStatus.BOOKED:
+                    schedule.status = CoachScheduleStatus.AVAILABLE
+                    current_app.logger.info(f'Coach Schedule {schedule.id} released from booking {booking.id}')
+            
             current_app.logger.info(f'Coach Booking {booking.id} expired and cancelled')
         
         if expired_bookings:
@@ -131,10 +138,22 @@ def mark_completed_coach_bookings():
         for booking in paid_bookings:
             if booking.booking_date < today:
                 booking.status = CoachBookingStatus.COMPLETED
+                
+                if booking.schedule_id:
+                    schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                    if schedule and schedule.status == CoachScheduleStatus.BOOKED:
+                        schedule.status = CoachScheduleStatus.AVAILABLE
+                
                 completed_count += 1
             elif booking.booking_date == today:
                 if now >= booking.end_time:
                     booking.status = CoachBookingStatus.COMPLETED
+                    
+                    if booking.schedule_id:
+                        schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                        if schedule and schedule.status == CoachScheduleStatus.BOOKED:
+                            schedule.status = CoachScheduleStatus.AVAILABLE
+                    
                     completed_count += 1
         
         if completed_count > 0:

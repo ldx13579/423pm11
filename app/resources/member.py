@@ -204,10 +204,6 @@ class CouponRedeemResource(Resource):
     @jwt_required()
     def post(self):
         user_id = get_jwt_identity()
-        user = User.query.get(user_id)
-        
-        if not user:
-            return {'message': '用户不存在'}, 404
         
         data = request.get_json()
         
@@ -216,6 +212,12 @@ class CouponRedeemResource(Resource):
         
         try:
             db.session.begin_nested()
+            
+            user = User.query.filter_by(id=user_id).with_for_update().first()
+            
+            if not user:
+                db.session.rollback()
+                return {'message': '用户不存在'}, 404
             
             coupon = Coupon.query.filter_by(id=data['coupon_id']).with_for_update().first()
             

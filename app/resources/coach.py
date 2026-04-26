@@ -494,34 +494,50 @@ class CoachBookingPayment(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        booking = CoachBooking.query.filter_by(id=booking_id).first()
-        
-        if not booking:
-            return {'message': '预约不存在'}, 404
-        
-        if booking.user_id != user_id:
-            return {'message': '权限不足'}, 403
-        
-        if booking.status == CoachBookingStatus.PAID:
-            return {'message': '预约已支付'}, 400
-        
-        if booking.status in [CoachBookingStatus.CANCELLED, CoachBookingStatus.EXPIRED, CoachBookingStatus.COMPLETED]:
-            return {'message': '预约已失效，无法支付'}, 400
-        
-        if booking.is_expired(current_app.config['BOOKING_LOCK_MINUTES']):
-            booking.status = CoachBookingStatus.EXPIRED
+        try:
+            db.session.begin_nested()
+            
+            booking = CoachBooking.query.filter_by(id=booking_id).with_for_update().first()
+            
+            if not booking:
+                db.session.rollback()
+                return {'message': '预约不存在'}, 404
+            
+            if booking.user_id != user_id:
+                db.session.rollback()
+                return {'message': '权限不足'}, 403
+            
+            if booking.status == CoachBookingStatus.PAID:
+                db.session.rollback()
+                return {'message': '预约已支付'}, 400
+            
+            if booking.status in [CoachBookingStatus.CANCELLED, CoachBookingStatus.EXPIRED, CoachBookingStatus.COMPLETED]:
+                db.session.rollback()
+                return {'message': '预约已失效，无法支付'}, 400
+            
+            if booking.is_expired(current_app.config['BOOKING_LOCK_MINUTES']):
+                booking.status = CoachBookingStatus.EXPIRED
+                db.session.commit()
+                return {'message': '预约锁定已超时，请重新预约'}, 400
+            
+            booking.status = CoachBookingStatus.PAID
+            booking.paid_at = datetime.utcnow()
+            
+            if booking.schedule_id:
+                schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                if schedule and schedule.status == CoachScheduleStatus.AVAILABLE:
+                    schedule.status = CoachScheduleStatus.BOOKED
+            
             db.session.commit()
-            return {'message': '预约锁定已超时，请重新预约'}, 400
-        
-        booking.status = CoachBookingStatus.PAID
-        booking.paid_at = datetime.utcnow()
-        
-        db.session.commit()
-        
-        return {
-            'message': '支付成功，教练预约已确认',
-            'booking': booking.to_dict(include_details=True)
-        }, 200
+            
+            return {
+                'message': '支付成功，教练预约已确认',
+                'booking': booking.to_dict(include_details=True)
+            }, 200
+            
+        except Exception as e:
+            db.session.rollback()
+            return {'message': f'支付失败: {str(e)}'}, 500
 
 class CoachBookingCancel(Resource):
     @jwt_required()
@@ -532,53 +548,75 @@ class CoachBookingCancel(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        booking = CoachBooking.query.filter_by(id=booking_id).first()
-        
-        if not booking:
-            return {'message': '预约不存在'}, 404
-        
-        is_coach = Coach.query.filter_by(user_id=user_id).first()
-        is_allowed = (
-            booking.user_id == user_id or
-            (is_coach and booking.coach_id == is_coach.id) or
-            user.is_admin
-        )
-        
-        if not is_allowed:
-            return {'message': '权限不足'}, 403
-        
-        if booking.status in [CoachBookingStatus.CANCELLED, CoachBookingStatus.EXPIRED, CoachBookingStatus.COMPLETED]:
-            return {'message': '预约已取消或失效'}, 400
-        
-        if booking.status == CoachBookingStatus.LOCKED:
+        try:
+            db.session.begin_nested()
+            
+            booking = CoachBooking.query.filter_by(id=booking_id).with_for_update().first()
+            
+            if not booking:
+                db.session.rollback()
+                return {'message': '预约不存在'}, 404
+            
+            is_coach = Coach.query.filter_by(user_id=user_id).first()
+            is_allowed = (
+                booking.user_id == user_id or
+                (is_coach and booking.coach_id == is_coach.id) or
+                user.is_admin
+            )
+            
+            if not is_allowed:
+                db.session.rollback()
+                return {'message': '权限不足'}, 403
+            
+            if booking.status in [CoachBookingStatus.CANCELLED, CoachBookingStatus.EXPIRED, CoachBookingStatus.COMPLETED]:
+                db.session.rollback()
+                return {'message': '预约已取消或失效'}, 400
+            
+            if booking.status == CoachBookingStatus.LOCKED:
+                booking.status = CoachBookingStatus.CANCELLED
+                booking.cancelled_at = datetime.utcnow()
+                
+                if booking.schedule_id:
+                    schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                    if schedule and schedule.status == CoachScheduleStatus.BOOKED:
+                        schedule.status = CoachScheduleStatus.AVAILABLE
+                
+                db.session.commit()
+                return {'message': '预约已取消'}, 200
+            
+            if booking.status != CoachBookingStatus.PAID:
+                db.session.rollback()
+                return {'message': '预约状态异常，无法取消'}, 400
+            
+            booking_datetime = datetime.combine(booking.booking_date, booking.start_time)
+            free_cancel_hours = current_app.config['FREE_CANCEL_HOURS']
+            
+            can_cancel_free = datetime.utcnow() + timedelta(hours=free_cancel_hours) <= booking_datetime
+            
             booking.status = CoachBookingStatus.CANCELLED
             booking.cancelled_at = datetime.utcnow()
+            
+            if booking.schedule_id:
+                schedule = CoachSchedule.query.filter_by(id=booking.schedule_id).with_for_update().first()
+                if schedule and schedule.status == CoachScheduleStatus.BOOKED:
+                    schedule.status = CoachScheduleStatus.AVAILABLE
+            
             db.session.commit()
-            return {'message': '预约已取消'}, 200
-        
-        if booking.status != CoachBookingStatus.PAID:
-            return {'message': '预约状态异常，无法取消'}, 400
-        
-        booking_datetime = datetime.combine(booking.booking_date, booking.start_time)
-        free_cancel_hours = current_app.config['FREE_CANCEL_HOURS']
-        
-        can_cancel_free = datetime.utcnow() + timedelta(hours=free_cancel_hours) <= booking_datetime
-        
-        booking.status = CoachBookingStatus.CANCELLED
-        booking.cancelled_at = datetime.utcnow()
-        
-        db.session.commit()
-        
-        if can_cancel_free:
-            return {
-                'message': '预约已免费取消',
-                'booking': booking.to_dict()
-            }, 200
-        else:
-            return {
-                'message': f'预约已取消，因距开始不足{free_cancel_hours}小时，可能需按规则退款',
-                'booking': booking.to_dict()
-            }, 200
+            
+            if can_cancel_free:
+                return {
+                    'message': '预约已免费取消',
+                    'booking': booking.to_dict()
+                }, 200
+            else:
+                return {
+                    'message': f'预约已取消，因距开始不足{free_cancel_hours}小时，可能需按规则退款',
+                    'booking': booking.to_dict()
+                }, 200
+                
+        except Exception as e:
+            db.session.rollback()
+            return {'message': f'取消失败: {str(e)}'}, 500
 
 class CoachReviewList(Resource):
     def get(self, coach_id):
@@ -613,11 +651,6 @@ class CoachReviewList(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        coach = Coach.query.filter_by(id=coach_id).first()
-        
-        if not coach:
-            return {'message': '教练不存在'}, 404
-        
         data = request.get_json()
         
         required_fields = ['coach_booking_id', 'rating']
@@ -625,42 +658,58 @@ class CoachReviewList(Resource):
             if field not in data:
                 return {'message': f'{field} 不能为空'}, 400
         
-        booking = CoachBooking.query.filter_by(
-            id=data['coach_booking_id'],
-            user_id=user_id,
-            coach_id=coach_id,
-            status=CoachBookingStatus.COMPLETED
-        ).first()
-        
-        if not booking:
-            return {'message': '只能评价已完成的预约'}, 400
-        
-        existing_review = CoachReview.query.filter_by(coach_booking_id=booking.id).first()
-        if existing_review:
-            return {'message': '已评价过该预约'}, 400
-        
-        rating = data['rating']
-        if rating < 1 or rating > 5:
-            return {'message': '评分需在1-5之间'}, 400
-        
-        review = CoachReview(
-            coach_id=coach_id,
-            user_id=user_id,
-            coach_booking_id=booking.id,
-            rating=rating,
-            comment=data.get('comment'),
-            is_anonymous=data.get('is_anonymous', False)
-        )
-        
-        db.session.add(review)
-        db.session.flush()
-        
-        stats = coach.refresh_rating()
-        
-        db.session.commit()
-        
-        return {
-            'message': '评价成功',
-            'review': review.to_dict(),
-            'coach_stats': stats
-        }, 201
+        try:
+            db.session.begin_nested()
+            
+            coach = Coach.query.filter_by(id=coach_id).with_for_update().first()
+            
+            if not coach:
+                db.session.rollback()
+                return {'message': '教练不存在'}, 404
+            
+            booking = CoachBooking.query.filter_by(
+                id=data['coach_booking_id'],
+                user_id=user_id,
+                coach_id=coach_id,
+                status=CoachBookingStatus.COMPLETED
+            ).with_for_update().first()
+            
+            if not booking:
+                db.session.rollback()
+                return {'message': '只能评价已完成的预约'}, 400
+            
+            existing_review = CoachReview.query.filter_by(coach_booking_id=booking.id).first()
+            if existing_review:
+                db.session.rollback()
+                return {'message': '已评价过该预约'}, 400
+            
+            rating = data['rating']
+            if rating < 1 or rating > 5:
+                db.session.rollback()
+                return {'message': '评分需在1-5之间'}, 400
+            
+            review = CoachReview(
+                coach_id=coach_id,
+                user_id=user_id,
+                coach_booking_id=booking.id,
+                rating=rating,
+                comment=data.get('comment'),
+                is_anonymous=data.get('is_anonymous', False)
+            )
+            
+            db.session.add(review)
+            db.session.flush()
+            
+            stats = coach.refresh_rating()
+            
+            db.session.commit()
+            
+            return {
+                'message': '评价成功',
+                'review': review.to_dict(),
+                'coach_stats': stats
+            }, 201
+            
+        except Exception as e:
+            db.session.rollback()
+            return {'message': f'评价失败: {str(e)}'}, 500
