@@ -46,7 +46,39 @@ class Coach(db.Model):
     bookings = db.relationship('CoachBooking', backref='coach', lazy='dynamic')
     reviews = db.relationship('CoachReview', backref='coach', lazy='dynamic')
     
-    def to_dict(self, include_details=False):
+    def calculate_rating(self):
+        from sqlalchemy import func
+        
+        result = db.session.query(
+            func.count(CoachReview.id).label('count'),
+            func.avg(CoachReview.rating).label('avg_rating')
+        ).filter(
+            CoachReview.coach_id == self.id
+        ).first()
+        
+        count = result.count or 0
+        avg_rating = result.avg_rating or 5.0
+        
+        return {
+            'count': count,
+            'rating': round(avg_rating, 1)
+        }
+    
+    def refresh_rating(self):
+        stats = self.calculate_rating()
+        self.review_count = stats['count']
+        self.rating = stats['rating']
+        return stats
+    
+    def to_dict(self, include_details=False, calculate_rating=False):
+        if calculate_rating:
+            stats = self.calculate_rating()
+            rating = stats['rating']
+            review_count = stats['count']
+        else:
+            rating = self.rating
+            review_count = self.review_count
+        
         result = {
             'id': self.id,
             'user_id': self.user_id,
@@ -57,8 +89,8 @@ class Coach(db.Model):
             'description': self.description,
             'experience_years': self.experience_years,
             'hourly_rate': self.hourly_rate,
-            'rating': self.rating,
-            'review_count': self.review_count,
+            'rating': rating,
+            'review_count': review_count,
             'status': self.status,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }

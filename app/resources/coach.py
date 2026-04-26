@@ -655,16 +655,12 @@ class CoachReviewList(Resource):
         db.session.add(review)
         db.session.flush()
         
-        total_reviews = coach.review_count + 1
-        current_total = coach.rating * coach.review_count
-        new_rating = (current_total + rating) / total_reviews
-        
-        coach.rating = round(new_rating, 1)
-        coach.review_count = total_reviews
+        stats = coach.refresh_rating()
         
         db.session.commit()
         
         return {
             'message': '评价成功',
-            'review': review.to_dict()
+            'review': review.to_dict(),
+            'coach_stats': stats
         }, 201

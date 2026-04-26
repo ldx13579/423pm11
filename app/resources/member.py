@@ -20,23 +20,7 @@ class MemberInfo(Resource):
         if not user:
             return {'message': '用户不存在'}, 404
         
-        total_points_earned = db.session.query(
-            db.func.coalesce(db.func.sum(PointHistory.points_change), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.EARN, PointType.ADMIN_GRANT])
-        ).scalar()
-        
-        total_points_spent = db.session.query(
-            db.func.coalesce(db.func.abs(db.func.sum(PointHistory.points_change)), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.SPEND, PointType.EXPIRE, PointType.ADMIN_DEDUCT])
-        ).scalar()
-        
-        current_points = total_points_earned - total_points_spent
-        
-        level_code, level_config = get_member_level(current_points)
+        level_code, level_config = user.get_member_level()
         
         active_coupons = UserCoupon.query.filter(
             UserCoupon.user_id == user_id,
@@ -46,11 +30,10 @@ class MemberInfo(Resource):
         valid_coupons = [uc for uc in active_coupons if uc.is_valid()]
         
         return {
-            'user': user.to_dict(),
+            'user': user.to_dict(include_points=True),
             'points': {
-                'current': current_points,
-                'total_earned': total_points_earned,
-                'total_spent': total_points_spent
+                'current': user.points_current,
+                'total_earned': user.points_total_earned
             },
             'member_level': {
                 'code': level_code,
@@ -87,22 +70,9 @@ class PointHistoryList(Resource):
         query = query.order_by(PointHistory.created_at.desc())
         pagination = query.paginate(page=page, per_page=per_page, error_out=False)
         
-        total_points_earned = db.session.query(
-            db.func.coalesce(db.func.sum(PointHistory.points_change), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.EARN, PointType.ADMIN_GRANT])
-        ).scalar()
-        
-        total_points_spent = db.session.query(
-            db.func.coalesce(db.func.abs(db.func.sum(PointHistory.points_change)), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.SPEND, PointType.EXPIRE, PointType.ADMIN_DEDUCT])
-        ).scalar()
-        
         return {
-            'current_points': total_points_earned - total_points_spent,
+            'current_points': user.points_current,
+            'total_earned': user.points_total_earned,
             'histories': [h.to_dict() for h in pagination.items],
             'total': pagination.total,
             'page': page,
@@ -244,82 +214,77 @@ class CouponRedeemResource(Resource):
         if not data or not data.get('coupon_id'):
             return {'message': '优惠券ID不能为空'}, 400
         
-        coupon = Coupon.query.get(data['coupon_id'])
-        
-        if not coupon:
-            return {'message': '优惠券不存在'}, 404
-        
-        if not coupon.is_valid(user_id):
-            return {'message': '优惠券不可用或已过期'}, 400
-        
-        if coupon.per_user_limit:
-            user_count = UserCoupon.query.filter_by(
-                user_id=user_id,
-                coupon_id=coupon.id
-            ).count()
-            if user_count >= coupon.per_user_limit:
-                return {'message': '已达到领取上限'}, 400
-        
-        total_points_earned = db.session.query(
-            db.func.coalesce(db.func.sum(PointHistory.points_change), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.EARN, PointType.ADMIN_GRANT])
-        ).scalar()
-        
-        total_points_spent = db.session.query(
-            db.func.coalesce(db.func.abs(db.func.sum(PointHistory.points_change)), 0)
-        ).filter(
-            PointHistory.user_id == user_id,
-            PointHistory.history_type.in_([PointType.SPEND, PointType.EXPIRE, PointType.ADMIN_DEDUCT])
-        ).scalar()
-        
-        current_points = total_points_earned - total_points_spent
-        
-        points_required = data.get('points_required', 0)
-        if points_required > 0:
-            if current_points < points_required:
-                return {
-                    'message': f'积分不足，需要 {points_required} 积分，当前 {current_points} 积分'
-                }, 400
+        try:
+            db.session.begin_nested()
             
-            score_before = current_points
-            score_after = current_points - points_required
+            coupon = Coupon.query.filter_by(id=data['coupon_id']).with_for_update().first()
             
-            point_history = PointHistory(
+            if not coupon:
+                db.session.rollback()
+                return {'message': '优惠券不存在'}, 404
+            
+            if not coupon.is_valid(user_id):
+                db.session.rollback()
+                return {'message': '优惠券不可用或已过期'}, 400
+            
+            if coupon.per_user_limit:
+                user_count = UserCoupon.query.filter_by(
+                    user_id=user_id,
+                    coupon_id=coupon.id
+                ).count()
+                if user_count >= coupon.per_user_limit:
+                    db.session.rollback()
+                    return {'message': '已达到领取上限'}, 400
+            
+            if coupon.used_quantity >= coupon.total_quantity:
+                db.session.rollback()
+                return {'message': '优惠券已被领完'}, 400
+            
+            points_required = data.get('points_required', 0)
+            if points_required > 0:
+                if user.points_current < points_required:
+                    db.session.rollback()
+                    return {
+                        'message': f'积分不足，需要 {points_required} 积分，当前 {user.points_current} 积分'
+                    }, 400
+                
+                user.deduct_points(
+                    points=points_required,
+                    description=f'兑换优惠券 {coupon.name}，消耗 {points_required} 积分',
+                    reference_id=coupon.id,
+                    reference_type='coupon_redeem',
+                    history_type=PointType.SPEND
+                )
+            
+            user_coupon = UserCoupon(
                 user_id=user_id,
-                points_change=-points_required,
-                points_before=score_before,
-                points_after=score_after,
-                history_type=PointType.SPEND,
-                description=f'兑换优惠券 {coupon.name}，消耗 {points_required} 积分',
-                reference_id=coupon.id,
-                reference_type='coupon_redeem'
+                coupon_id=coupon.id,
+                status=UserCouponStatus.UNUSED,
+                acquired_at=datetime.utcnow()
             )
-            db.session.add(point_history)
-        
-        user_coupon = UserCoupon(
-            user_id=user_id,
-            coupon_id=coupon.id,
-            status=UserCouponStatus.UNUSED,
-            acquired_at=datetime.utcnow()
-        )
-        db.session.add(user_coupon)
-        
-        coupon_redeem = CouponRedeem(
-            coupon_id=coupon.id,
-            user_id=user_id,
-            points_used=points_required
-        )
-        db.session.add(coupon_redeem)
-        
-        db.session.commit()
-        
-        return {
-            'message': '优惠券领取成功',
-            'user_coupon': user_coupon.to_dict(),
-            'points_used': points_required
-        }, 200
+            db.session.add(user_coupon)
+            
+            coupon_redeem = CouponRedeem(
+                coupon_id=coupon.id,
+                user_id=user_id,
+                points_used=points_required
+            )
+            db.session.add(coupon_redeem)
+            
+            coupon.used_quantity += 1
+            
+            db.session.commit()
+            
+            return {
+                'message': '优惠券领取成功',
+                'user_coupon': user_coupon.to_dict(),
+                'points_used': points_required,
+                'remaining_points': user.points_current
+            }, 200
+            
+        except Exception as e:
+            db.session.rollback()
+            return {'message': f'领取失败: {str(e)}'}, 500
 
 class CouponCalculate(Resource):
     @jwt_required()
